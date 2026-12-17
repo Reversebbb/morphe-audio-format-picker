@@ -1,0 +1,177 @@
+diff --git a/extensions/youtube/src/main/java/app/morphe/extension/youtube/patches/AudioFormatPickerPatch.java b/extensions/youtube/src/main/java/app/morphe/extension/youtube/patches/AudioFormatPickerPatch.java
+new file mode 100644
+index 0000000..c6c346c
+--- /dev/null
++++ b/extensions/youtube/src/main/java/app/morphe/extension/youtube/patches/AudioFormatPickerPatch.java
+@@ -0,0 +1,77 @@
++/*
++ * Copyright 2026 Morphe.
++ * https://github.com/MorpheApp/morphe-patches
++ *
++ * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
++ */
++
++package app.morphe.extension.youtube.patches;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import app.morphe.extension.shared.Logger;
++import app.morphe.extension.shared.patches.VideoFormat.FormatInterface;
++import app.morphe.extension.youtube.settings.Settings;
++
++@SuppressWarnings("unused")
++public final class AudioFormatPickerPatch {
++
++    private AudioFormatPickerPatch() {
++    }
++
++    /**
++     * Injection point.
++     * <p>
++     * Called with the adaptive formats of every video, before the player picks the audio format
++     * to play. When a specific audio itag is selected in the settings, every other audio format is
++     * removed, so the player has no choice but the selected one. Video formats are never touched.
++     *
++     * @param videoId         The video id, or a placeholder when the formats are not for a video.
++     * @param adaptiveFormats The adaptive formats of the player response.
++     * @return The formats to use.
++     */
++    public static List<FormatInterface> selectAudioFormat(String videoId, List<FormatInterface> adaptiveFormats) {
++        try {
++            final String value = Settings.AUDIO_FORMAT_ITAG.get();
++
++            if (adaptiveFormats.isEmpty() || value == null || value.isEmpty() || "auto".equals(value)) {
++                return adaptiveFormats;
++            }
++
++            final int itag = Integer.parseInt(value);
++
++            boolean available = false;
++            for (FormatInterface format : adaptiveFormats) {
++                if (isAudio(format) && format.patch_getItag() == itag) {
++                    available = true;
++                    break;
++                }
++            }
++
++            if (!available) {
++                // Keep the app working when the selected format is not offered for this video.
++                Logger.printDebug(() -> "Audio itag " + itag + " is not available, video: " + videoId);
++                return adaptiveFormats;
++            }
++
++            List<FormatInterface> filteredFormats = new ArrayList<>(adaptiveFormats.size());
++            for (FormatInterface format : adaptiveFormats) {
++                if (!isAudio(format) || format.patch_getItag() == itag) {
++                    filteredFormats.add(format);
++                }
++            }
++
++            Logger.printDebug(() -> "Kept only audio itag " + itag + ", video: " + videoId);
++            return filteredFormats;
++        } catch (Exception ex) {
++            Logger.printException(() -> "selectAudioFormat failure", ex);
++            return adaptiveFormats;
++        }
++    }
++
++    private static boolean isAudio(FormatInterface format) {
++        final String mimeType = format.patch_getMimeType();
++        return mimeType != null && mimeType.startsWith("audio/");
++    }
++}
+diff --git a/extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java b/extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java
+index cba9e10..8da8303 100644
+--- a/extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java
++++ b/extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java
+@@ -1171,6 +1171,8 @@ public class Settings extends SharedYouTubeSettings {
+     public static final StringSetting PLAYBACK_SPEED_CHANNEL_WHITELIST = new StringSetting("morphe_playback_speed_channel_whitelist", "");
+     public static final BooleanSetting ENABLE_PLAYBACK_AUDIO_PITCH = new BooleanSetting("morphe_enable_playback_audio_pitch_controls", FALSE, parent(CUSTOM_SPEED_MENU));
+     public static final BooleanSetting PLAYBACK_AUDIO_TIME_STRETCHING = new BooleanSetting("morphe_playback_audio_time_stretching", FALSE, parentsAll(CUSTOM_SPEED_MENU, ENABLE_PLAYBACK_AUDIO_PITCH));
++    /** Audio format (itag) used for playback, or "auto" to let the app choose. */
++    public static final StringSetting AUDIO_FORMAT_ITAG = new StringSetting("morphe_audio_format_itag", "auto");
+     public static final BooleanSetting RESTORE_OLD_SPEED_MENU = new BooleanSetting("morphe_restore_old_speed_menu", FALSE, parent(CUSTOM_SPEED_MENU));
+     public static final StringSetting CUSTOM_PLAYBACK_SPEEDS = new StringSetting("morphe_custom_playback_speeds", "0.25\n0.5\n0.75\n1.0\n1.25\n1.5\n1.75\n2.0\n2.5\n3.0\n4.0\n5.0\n6.0\n7.0\n8.0", true);
+ 
+diff --git a/patches/src/main/kotlin/app/morphe/patches/youtube/video/audio/AudioFormatPickerPatch.kt b/patches/src/main/kotlin/app/morphe/patches/youtube/video/audio/AudioFormatPickerPatch.kt
+new file mode 100644
+index 0000000..73b5383
+--- /dev/null
++++ b/patches/src/main/kotlin/app/morphe/patches/youtube/video/audio/AudioFormatPickerPatch.kt
+@@ -0,0 +1,64 @@
++/*
++ * Copyright 2026 Morphe.
++ * https://github.com/MorpheApp/morphe-patches
++ *
++ * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
++ */
++
++package app.morphe.patches.youtube.video.audio
++
++import app.morphe.patcher.patch.patch
++import app.morphe.patches.shared.misc.settings.preference.ArrayResource
++import app.morphe.patches.shared.misc.settings.preference.ListPreference
++import app.morphe.patches.shared.misc.videoformat.hookAdaptiveFormat
++import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
++import app.morphe.patches.youtube.misc.settings.PreferenceScreen
++import app.morphe.patches.youtube.misc.settings.settingsPatch
++import app.morphe.patches.youtube.shared.Constants.COMPATIBILITY_YOUTUBE
++import app.morphe.patches.youtube.video.format.videoFormatPatch
++
++private const val EXTENSION_CLASS =
++    "Lapp/morphe/extension/youtube/patches/AudioFormatPickerPatch;"
++
++/**
++ * Adds a list preference that chooses which audio format (itag) of the player response is used.
++ *
++ * The adaptive formats are hooked by [videoFormatPatch], which must run first.
++ */
++val audioFormatPickerPatch = patch(
++    name = "Audio format picker",
++    description = "Adds an option to choose which audio format (itag) is used for playback."
++) {
++    dependsOn(
++        sharedExtensionPatch,
++        settingsPatch,
++        // Supplies the hook on the adaptive formats of the streams.
++        videoFormatPatch
++    )
++
++    compatibleWith(COMPATIBILITY_YOUTUBE)
++
++    execute {
++        PreferenceScreen.VIDEO_AUDIO.addPreferences(
++            ListPreference(
++                key = "morphe_audio_format_itag",
++                entries = ArrayResource(
++                    "morphe_audio_format_itag_entries",
++                    listOf(
++                        "Automatic (app default)",
++                        "Opus 251 - 160 kbps",
++                        "Opus 250 - 70 kbps",
++                        "Opus 249 - 50 kbps",
++                        "AAC 140 - 128 kbps"
++                    )
++                ),
++                entryValues = ArrayResource(
++                    "morphe_audio_format_itag_entry_values",
++                    listOf("auto", "251", "250", "249", "140")
++                )
++            )
++        )
++
++        hookAdaptiveFormat("$EXTENSION_CLASS->selectAudioFormat")
++    }
++}
+diff --git a/patches/src/main/resources/addresources/values/youtube/strings.xml b/patches/src/main/resources/addresources/values/youtube/strings.xml
+index a3b2872..5e683a0 100644
+--- a/patches/src/main/resources/addresources/values/youtube/strings.xml
++++ b/patches/src/main/resources/addresources/values/youtube/strings.xml
+@@ -2918,4 +2918,6 @@ Tap here to open OpenRouter.ai"</string>
+     <string name="morphe_youtube_builtin_search_history_title">Search history</string>
+     <string name="morphe_youtube_builtin_search_history_path">Settings > History &amp; privacy > Pause / Clear search history</string>
+     <string name="morphe_youtube_builtin_search_history_does">Pauses or clears your search history.</string>
++    <string name="morphe_audio_format_itag_title">Audio format</string>
++    <string name="morphe_audio_format_itag_summary">Choose which audio format (itag) is used for playback. Formats not offered for a video are ignored.</string>
+ </resources>
